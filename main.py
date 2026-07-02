@@ -21,7 +21,6 @@ sentence_model = None
 
 def ensure_sentence_model():
     pass
-        logging.info("SentenceTransformer model loaded")
 
 from config import (
     OLLAMA_BASE_URL,
