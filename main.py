@@ -11,23 +11,16 @@ from typing import List, Optional
 from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from openai import OpenAI
+import difflib
 
-try:
-    from sentence_transformers import SentenceTransformer, util
-except ImportError:
-    SentenceTransformer = None
-    util = None
-
+# We have removed heavy AI models (torch, sentence-transformers, openai)
+# due to memory constraints on the server.
+SentenceTransformer = None
+util = None
 sentence_model = None
 
 def ensure_sentence_model():
-    global sentence_model
-    if sentence_model is None:
-        if SentenceTransformer is None:
-            raise RuntimeError("sentence-transformers is not installed")
-        logging.info("Lazy loading SentenceTransformer model...")
-        sentence_model = SentenceTransformer('all-MiniLM-L6-v2')
+    pass
         logging.info("SentenceTransformer model loaded")
 
 from config import (
@@ -115,43 +108,11 @@ logging.basicConfig(
 
 
 def ensure_initialized():
-    """Lazy initialization of embeddings, vectorstore, and client.
-    
-    This initializes these expensive objects on first use (first endpoint call)
-    rather than at server startup to allow the server to start quickly.
-    Once initialized, objects are reused for all subsequent requests.
-    """
+    """AI endpoints are disabled due to memory constraints."""
     global embeddings, vectorstore, client
-    if embeddings is None or vectorstore is None or client is None:
-        logging.info("Lazy initialization: embeddings/vectorstore/client are missing — initializing now")
-        try:
-            # Import langchain modules here to avoid slow imports at server startup
-            from langchain_ollama import OllamaEmbeddings
-            from langchain_chroma import Chroma
-            
-            embeddings = OllamaEmbeddings(
-                model=EMBEDDING_MODEL,
-                base_url=OLLAMA_BASE_URL,
-                validate_model_on_init=False,
-            )
-            vectorstore = Chroma(
-                persist_directory=PERSIST_DIR,
-                embedding_function=embeddings,
-                collection_name=COLLECTION_NAME,
-            )
-            client = OpenAI(base_url=f"{OLLAMA_BASE_URL.rstrip('/')}/v1", api_key=OLLAMA_API_KEY)
-            logging.info("Lazy initialization complete")
-        except Exception:
-            tb = traceback.format_exc()
-            logging.error("Lazy initialization failed:\n%s", tb)
-            with open(os.path.join(LOG_DIR, "last_error.txt"), "w", encoding="utf-8") as fh:
-                fh.write(tb)
-            raise
-
-    if vectorstore is None:
-        message = "Vectorstore initialization returned None"
-        logging.error(message)
-        raise RuntimeError(message)
+    embeddings = None
+    vectorstore = None
+    client = None
 
 
 class MCQRequest(BaseModel):
@@ -829,10 +790,10 @@ def submit_qa_answer(request: QAEvaluateRequest):
         optional = eval_data.get("optional_keywords", [])
         max_marks = question_data.get("marks", 1)
         
-        ensure_sentence_model()
-        user_emb = sentence_model.encode(request.userAnswer, convert_to_tensor=True)
-        exp_emb = sentence_model.encode(expected_answer, convert_to_tensor=True)
-        sim_score = util.cos_sim(user_emb, exp_emb).item()
+        # Fallback to simple sequence matcher instead of heavy AI models
+        user_text_clean = request.userAnswer.strip().lower()
+        exp_text_clean = expected_answer.strip().lower()
+        sim_score = difflib.SequenceMatcher(None, user_text_clean, exp_text_clean).ratio()
         
         user_text = request.userAnswer.lower()
         matched_must = sum(1 for kw in must_have if kw.lower() in user_text)
