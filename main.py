@@ -6,12 +6,16 @@ import traceback
 import urllib.request
 import urllib.parse
 import re
-from typing import List, Optional
+from typing import List, Optional, Any, Dict
 
 from fastapi import FastAPI, HTTPException, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import difflib
+import httpx
+from datetime import datetime
+
+from services.grading.grading_service import GradingService
 
 # We have removed heavy AI models (torch, sentence-transformers, openai)
 # due to memory constraints on the server.
@@ -30,6 +34,7 @@ from config import (
     CHROMA_COLLECTION_NAME,
     FIRESTORE_HISTORY_COLLECTION,
     GOOGLE_OAUTH_CLIENT_ID,
+    QA_GRADING_MODE,
 )
 
 # Firebase client (optional)
@@ -341,7 +346,7 @@ def extract_json(text: str):
 
     # Remove markdown code fences
     code_fence_pattern = r'```(?:json|python|javascript|yaml)?\s*\n?(.*?)\n?```'
-    match = re.search(code_fence_pattern, text, re.DOTALL)
+    match = re.search(code_fence_pattern, text, re.IGNORECASE | re.DOTALL)
     if match:
         text = match.group(1).strip()
     
@@ -782,83 +787,30 @@ def submit_qa_answer(request: QAEvaluateRequest):
         if not question_data:
             raise HTTPException(status_code=404, detail="Question not found")
             
-        expected_answer = question_data.get("answer", "")
-        eval_data = question_data.get("evaluation", {})
-        min_similarity = eval_data.get("minimum_similarity", 0.70)
-        must_have = eval_data.get("must_have_keywords", [])
-        optional = eval_data.get("optional_keywords", [])
-        max_marks = question_data.get("marks", 1)
-        
-        # Fallback to simple sequence matcher instead of heavy AI models
-        user_text_clean = request.userAnswer.strip().lower()
-        exp_text_clean = expected_answer.strip().lower()
-        sim_score = difflib.SequenceMatcher(None, user_text_clean, exp_text_clean).ratio()
-        
-        user_text = request.userAnswer.lower()
-        matched_must = sum(1 for kw in must_have if kw.lower() in user_text)
-        matched_opt = sum(1 for kw in optional if kw.lower() in user_text)
-        
-        total_must = len(must_have)
-        total_opt = len(optional)
-        
-        keyword_score = 0.0
-        missing_keywords = []
-        
-        if total_must > 0 or total_opt > 0:
-            if total_must > 0:
-                must_score = matched_must / total_must
-                for kw in must_have:
-                    if kw.lower() not in user_text:
-                        missing_keywords.append(kw)
-            else:
-                must_score = 1.0
-                
-            if total_opt > 0:
-                opt_score = matched_opt / total_opt
-                for kw in optional:
-                    if kw.lower() not in user_text:
-                        missing_keywords.append(kw)
-            else:
-                opt_score = 1.0
-                
-            if total_must > 0 and total_opt > 0:
-                keyword_score = (must_score * 0.7) + (opt_score * 0.3)
-            else:
-                keyword_score = must_score if total_must > 0 else opt_score
-        else:
-            keyword_score = 1.0
+        result = GradingService.evaluate_answer(
+            question_id=str(request.questionId),
+            chapter=request.chapter,
+            version=request.version,
+            question_data=question_data,
+            user_answer=request.userAnswer,
+            preferred_mode=QA_GRADING_MODE
+        )
             
-        final_score = (sim_score * 0.7) + (keyword_score * 0.3)
-        
-        if final_score < min_similarity:
-            marks_awarded = 0
-            feedback = f"Your answer missed the core concepts."
-        else:
-            if final_score >= 0.95:
-                marks_awarded = max_marks
-                feedback = "Excellent! You correctly explained the main concepts."
-            else:
-                scaled = 0.5 + 0.5 * ((final_score - min_similarity) / (1.0 - min_similarity))
-                marks_awarded = round(scaled * max_marks * 2) / 2
-                feedback = "Your answer is mostly correct but could be improved by including more specific details."
-                
-        if missing_keywords:
-            feedback += " Missing concepts: " + ", ".join(missing_keywords)
-            
+        # Match exactly the frontend API contract
         return {
-            "marksAwarded": marks_awarded,
-            "maxMarks": max_marks,
-            "similarity": round(sim_score, 2),
-            "keywordCoverage": round(keyword_score * 100),
-            "feedback": feedback,
-            "missingKeywords": missing_keywords,
-            "modelAnswer": expected_answer,
+            "marksAwarded": result["marksAwarded"],
+            "maxMarks": result["maxMarks"],
+            "similarity": result["similarity"],
+            "keywordCoverage": result["keywordCoverage"],
+            "feedback": result["feedback"],
+            "missingKeywords": result["missingKeywords"],
+            "evaluator": result.get("evaluator", "Unknown"),
+            "modelAnswer": question_data.get("answer", ""),
             "explanation": question_data.get("explanation", ""),
             "page_number": question_data.get("page_number", "")
         }
     except Exception as e:
-        import traceback
-        logging.error(f"Error in QA evaluate: {traceback.format_exc()}")
+        logging.error(f"Error submitting QA answer: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/qa/history")

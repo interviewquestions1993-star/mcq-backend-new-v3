@@ -12,6 +12,13 @@ HF_TOKEN = os.getenv("HF_TOKEN", "")
 HF_MODEL = os.getenv("HF_MODEL", "deepseek-ai/DeepSeek-V4-Flash")
 HF_API_URL = "https://router.huggingface.co/v1"  # OpenAI-compatible endpoint
 
+# QA Answer Evaluation Configuration
+QA_GRADING_MODE = os.getenv("QA_GRADING_MODE", "ai").strip().lower()
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
+QA_AI_MODEL = os.getenv("QA_AI_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
+QA_AI_FALLBACK_MODEL = os.getenv("QA_AI_FALLBACK_MODEL", "meta/llama3-70b-instruct")
+QA_AI_TIMEOUT = int(os.getenv("QA_AI_TIMEOUT", 20))
+QA_AI_TEMPERATURE = float(os.getenv("QA_AI_TEMPERATURE", 0))
 # Ollama / local model configuration
 # Ollama client libraries usually add /v1 automatically, so keep the base URL at the server root.
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
