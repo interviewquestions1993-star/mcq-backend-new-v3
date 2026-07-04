@@ -8,9 +8,9 @@ import urllib.parse
 import re
 from typing import List, Optional, Any, Dict
 
-from fastapi import FastAPI, HTTPException, Header, Depends
+from fastapi import FastAPI, HTTPException, Header, Depends, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import difflib
 import httpx
 from datetime import datetime
@@ -133,6 +133,17 @@ class CBSEMCQRequest(BaseModel):
     chapter: Optional[str] = None
     version: Optional[str] = "V1"
     quiz_type: Optional[str] = "MCQ"
+    board: Optional[str] = "CBSE"
+    class_num: Optional[str] = Field(alias="class", default="8")
+    subject: Optional[str] = "Science"
+
+class ProgressRequest(BaseModel):
+    board: str = "CBSE"
+    class_num: str = Field(alias="class", default="8")
+    subject: str = "Science"
+    chapter: str
+    version: str = "V1"
+    questionType: str = "MCQ"
 
 
 class MCQHistoryRecord(BaseModel):
@@ -157,6 +168,9 @@ class QAEvaluateRequest(BaseModel):
 
 class QAHistoryRecord(BaseModel):
     quizType: str = "qa"
+    board: str = "CBSE"
+    class_num: str = Field(alias="class", default="8")
+    subject: str = "Science"
     chapter: str
     version: str
     questions: list[dict]
@@ -335,6 +349,15 @@ def verify_google_token(authorization: str | None = Header(None, alias="Authoriz
         'user_name': claims.get('name') or claims.get('email') or 'Unknown'
     }
 
+def verify_google_token_optional(authorization: Optional[str] = Header(None)) -> Optional[dict]:
+    if not authorization:
+        return None
+    if not authorization.startswith("Bearer "):
+        return None
+    try:
+        return verify_google_token(authorization)
+    except Exception:
+        return None
 
 def extract_json(text: str):
     import re
@@ -531,9 +554,78 @@ Only return valid JSON. Do not include any extra text outside the JSON object.""
             fh.write(tb)
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.get("/api/progress")
+def get_progress(
+    board: str = Query("CBSE"),
+    class_num: str = Query("8", alias="class"),
+    subject: str = Query("Science"),
+    chapter: str = Query(...),
+    version: str = Query("V1"),
+    questionType: str = Query("MCQ"),
+    current_user: dict = Depends(verify_google_token)
+):
+    import re
+    try:
+        entries = fetch_cbse_mcqs(chapter_name=chapter, version=version, quiz_type=questionType)
+        total = len(entries)
+    except Exception:
+        total = 0
+
+    attempted_ids = []
+    last_attempt = None
+    if get_firestore_client and FIREBASE_ENABLED:
+        try:
+            db = get_firestore_client()
+            doc_id = f"{board}_{class_num}_{subject}_{chapter}_{questionType}_{version}"
+            doc_id = re.sub(r'[^a-zA-Z0-9_]', '_', doc_id.replace(' ', '_')).lower()
+            doc_snap = db.collection("users").document(current_user["user_id"]).collection("progress").document(doc_id).get()
+            if doc_snap.exists:
+                data = doc_snap.to_dict()
+                attempted_ids = data.get("attemptedQuestionIds", [])
+                last_attempt = data.get("lastAttemptAt")
+        except Exception as exc:
+            logging.error("Failed to get progress: %s", exc)
+
+    attempted = len(attempted_ids)
+    remaining = max(0, total - attempted)
+    percentage = (attempted / total * 100) if total > 0 else 0.0
+    completed = (attempted >= total) and total > 0
+
+    return {
+        "board": board,
+        "class": class_num,
+        "subject": subject,
+        "chapter": chapter,
+        "version": version,
+        "questionType": questionType,
+        "totalQuestions": total,
+        "attemptedQuestions": attempted,
+        "remainingQuestions": remaining,
+        "percentageCompleted": percentage,
+        "completed": completed,
+        "lastAttemptAt": last_attempt
+    }
+
+@app.post("/api/progress/reset")
+def reset_progress(
+    request: ProgressRequest,
+    current_user: dict = Depends(verify_google_token)
+):
+    import re
+    if get_firestore_client and FIREBASE_ENABLED:
+        try:
+            db = get_firestore_client()
+            doc_id = f"{request.board}_{request.class_num}_{request.subject}_{request.chapter}_{request.questionType}_{request.version}"
+            doc_id = re.sub(r'[^a-zA-Z0-9_]', '_', doc_id.replace(' ', '_')).lower()
+            db.collection("users").document(current_user["user_id"]).collection("progress").document(doc_id).delete()
+        except Exception as exc:
+            logging.error("Failed to reset progress: %s", exc)
+            raise HTTPException(status_code=500, detail="Failed to reset progress")
+
+    return {"status": "success", "message": "Progress reset"}
 
 @app.post("/api/mcq/cbse")
-def get_cbse_mcqs(request: CBSEMCQRequest):
+def get_cbse_mcqs(request: CBSEMCQRequest, current_user: dict | None = Depends(verify_google_token_optional)):
     import re
 
     raw_query = (request.topic or "").strip()
@@ -689,6 +781,35 @@ def get_cbse_mcqs(request: CBSEMCQRequest):
     else:
         pool = filtered
 
+    # --- Progress Tracking Logic ---
+    if current_user and get_firestore_client and FIREBASE_ENABLED and request.board and request.subject and chapter_name:
+        try:
+            db = get_firestore_client()
+            doc_id = f"{request.board}_{request.class_num}_{request.subject}_{chapter_name}_{quiz_type.upper()}_{version.upper()}"
+            # Normalize doc id: replace spaces with underscores, remove special chars
+            doc_id = re.sub(r'[^a-zA-Z0-9_]', '_', doc_id.replace(' ', '_')).lower()
+            
+            progress_ref = db.collection("users").document(current_user["user_id"]).collection("progress").document(doc_id)
+            doc_snap = progress_ref.get()
+            if doc_snap.exists:
+                data = doc_snap.to_dict()
+                attempted = data.get("attemptedQuestionIds", [])
+                
+                if attempted:
+                    pool = [q for q in pool if q.get("id") not in attempted and q.get("questionId") not in attempted]
+        except Exception as exc:
+            logging.error("Failed to fetch progress for filtering: %s", exc)
+
+    if len(pool) == 0 and len(entries) > 0:
+        return {
+            "topic": request.topic or "CBSE",
+            "num_questions": 0,
+            "questions": [],
+            "status": "completed",
+            "completed": True,
+            "message": "Congratulations! You have attempted all questions for this chapter. Click Reset Progress to practice again."
+        }
+
     # Randomize selection so each call returns a different subset
     if request.num_questions < 0:
         count = len(pool)
@@ -736,6 +857,44 @@ def save_mcq_history(record: MCQHistoryRecord, current_user: dict | None = Depen
 
     try:
         save_ai_response(collection_name, record.dict())
+        
+        # --- Progress Tracking ArrayUnion ---
+        if current_user and get_firestore_client and record.topic:
+            import re
+            db = get_firestore_client()
+            board, class_num, subject, chapter, quiz_type, version = "CBSE", "8", "Science", "", "MCQ", "V1"
+            m = re.match(r"(?i)(CBSE|ICSE|NEET|JEE)\s+Class\s+(\d+)\s+([a-z0-9\- ]+):", record.topic)
+            if m:
+                board = m.group(1).upper()
+                class_num = m.group(2)
+                subject = m.group(3).strip().title()
+                rest = record.topic[m.end():].strip()
+                match = re.search(r'-(MCQ|QA)-(v\d+)$', rest, re.IGNORECASE)
+                if match:
+                    quiz_type = match.group(1).upper()
+                    version = match.group(2).upper()
+                    chapter = rest[:match.start()].strip()
+            
+            if chapter and _fb_firestore:
+                doc_id = f"{board}_{class_num}_{subject}_{chapter}_{quiz_type}_{version}"
+                doc_id = re.sub(r'[^a-zA-Z0-9_]', '_', doc_id.replace(' ', '_')).lower()
+                
+                attempted_ids = []
+                for q in record.questions:
+                    qid = q.get("id") or q.get("questionId")
+                    if qid is not None:
+                        attempted_ids.append(qid)
+                        
+                if attempted_ids:
+                    progress_ref = db.collection("users").document(current_user["user_id"]).collection("progress").document(doc_id)
+                    progress_ref.set({
+                        "attemptedQuestionIds": _fb_firestore.ArrayUnion(attempted_ids),
+                        "lastAttemptAt": datetime.utcnow().isoformat() + "Z"
+                    }, merge=True)
+                    
+                    # Update totalAttempted length via a transaction or simple read (for simplicity, we let /api/progress calculate it on read)
+        # ------------------------------------
+
         return {"status": "success", "message": "History saved to Firebase.", "record": record.dict()}
     except Exception as exc:
         logging.error("Failed to save history: %s", exc)
@@ -830,6 +989,28 @@ def save_qa_history(record: QAHistoryRecord, current_user: dict | None = Depends
 
     try:
         save_ai_response(collection_name, record.dict())
+        
+        # --- Progress Tracking ArrayUnion ---
+        if current_user and get_firestore_client and _fb_firestore and record.chapter:
+            import re
+            db = get_firestore_client()
+            doc_id = f"{record.board}_{record.class_num}_{record.subject}_{record.chapter}_QA_{record.version}"
+            doc_id = re.sub(r'[^a-zA-Z0-9_]', '_', doc_id.replace(' ', '_')).lower()
+            
+            attempted_ids = []
+            for q in record.questions:
+                qid = q.get("id") or q.get("questionId")
+                if qid is not None:
+                    attempted_ids.append(qid)
+                    
+            if attempted_ids:
+                progress_ref = db.collection("users").document(current_user["user_id"]).collection("progress").document(doc_id)
+                progress_ref.set({
+                    "attemptedQuestionIds": _fb_firestore.ArrayUnion(attempted_ids),
+                    "lastAttemptAt": datetime.utcnow().isoformat() + "Z"
+                }, merge=True)
+        # ------------------------------------
+        
         return {"status": "success", "message": "History saved to Firebase.", "record": record.dict()}
     except Exception as exc:
         logging.error("Failed to save history: %s", exc)
