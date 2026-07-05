@@ -340,7 +340,13 @@ def verify_google_token(authorization: str | None = Header(None, alias="Authoriz
 
     try:
         request = google_requests.Request()
-        claims = id_token.verify_oauth2_token(token, request, GOOGLE_OAUTH_CLIENT_ID or None)
+        # Allow tokens up to 24 hours (86400s) expired to prevent 401s during long quizzes
+        claims = id_token.verify_oauth2_token(
+            token, 
+            request, 
+            GOOGLE_OAUTH_CLIENT_ID or None,
+            clock_skew_in_seconds=86400
+        )
     except Exception as exc:
         logging.warning('Google token verification failed: %s', exc)
         raise HTTPException(status_code=401, detail="Invalid authentication token") from exc
