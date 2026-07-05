@@ -226,6 +226,11 @@ def fetch_cbse_mcqs(chapter_name: Optional[str] = None, version: str = "V1", qui
             # `json.loads` fail. Sanitize the text by escaping control characters
             # that appear while inside a JSON string.
             def _sanitize_json_text(s: str) -> str:
+                import re
+                # Strip trailing commas from arrays and objects
+                s = re.sub(r',\s*}', '}', s)
+                s = re.sub(r',\s*]', ']', s)
+                
                 out_chars = []
                 in_str = False
                 esc = False
